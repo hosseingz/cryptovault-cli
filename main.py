@@ -493,7 +493,7 @@ class SecureBackupCLI:
         self.manager.create_directory(full_path)
         print(f"[-] Created directory '{key}'. You can now 'cd' into it.")
 
-    def cmd_get(self, key: str, reveal: bool = False):
+    def cmd_get(self, key: str, reveal: bool = False, copy_to_clipboard: bool = False):
         """Retrieves and displays a value or renders a directory subtree. Values are masked by default unless reveal is True."""
         target_key = self._resolve_key(key)
 
@@ -508,6 +508,14 @@ class SecureBackupCLI:
                 actual_val = target_value["value"] if self.manager._is_wrapped_value(target_value) else target_value
                 display_val = actual_val if reveal else "********"
                 print(f"\n{target_key}: {display_val}")
+                
+                if copy_to_clipboard:
+                    try:
+                        import pyperclip
+                        pyperclip.copy(str(actual_val))
+                        print(f"[-] Value for '{target_key}' copied to system clipboard.")
+                    except ImportError:
+                        print("[!] 'pyperclip' module is not installed. Run 'pip install pyperclip' to enable system clipboard copying.")
         else:
             print(f"[!] Key or Index '{key}' not found here.")
 
@@ -914,7 +922,7 @@ class SecureBackupCLI:
         print("  cd <key/id>                            - Move into a key (use 'cd ..' to go back)")
         print("  mkdir <key>                            - Create a new empty nested directory")
         print("  find <q> [-k] [-v] [-s]                - Search vault (mask values unless -s is set)")
-        print("  get <key/id> [-r|--reveal]             - View a key's value (masked by default)")
+        print("  get <key/id> [-r|--reveal] [-c|--copy] - View a key's value (masked by default) and optionally copy to clipboard")
         print("  info <key/id>                          - View metadata (created_at, updated_at) for a node")
         print("  genpass [len] [-ns] [-nn] [-s <k>]     - Generate a strong password")
         print("  set <k> <v>                            - Set a value at the current path")
@@ -996,15 +1004,22 @@ class SecureBackupCLI:
                 elif cmd == "get":
                     raw_args = raw_line.split()[1:]
                     if not raw_args:
-                        print("[!] Usage: get <key_name or id> [-r | --reveal]")
+                        print("[!] Usage: get <key_name or id> [-r | --reveal] [-c | --copy]")
                         continue
                     
                     target_key = raw_args[0]
                     reveal = False
-                    if len(raw_args) > 1 and raw_args[1].lower() in ("-r", "--reveal"):
-                        reveal = True
+                    copy_to_clipboard = False
                     
-                    self.cmd_get(target_key, reveal=reveal)
+                    for arg in raw_args[1:]:
+                        if arg.lower() in ("-r", "--reveal"):
+                            reveal = True
+                        elif arg.lower() in ("-c", "--copy"):
+                            copy_to_clipboard = True
+                        else:
+                            print(f"[!] Unknown option '{arg}'.")
+                    
+                    self.cmd_get(target_key, reveal=reveal, copy_to_clipboard=copy_to_clipboard)
                 elif cmd == "genpass":
                     # Extract all arguments following the 'genpass' command
                     raw_args = raw_line.split()[1:]

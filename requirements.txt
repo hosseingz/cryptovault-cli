@@ -1,1 +1,2 @@
 cryptography==48.0.0
+pyperclip==1.11.0

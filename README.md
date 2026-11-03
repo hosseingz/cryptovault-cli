@@ -8,10 +8,12 @@ Data is decrypted strictly into RAM during runtime and is never leaked to the di
 
 ## 🔒 Security Architecture
 
-* **Key Derivation:** PBKDF2HMAC utilizing SHA-256 with 600,000 iterations (OWASP compliant) to derive a secure 32-byte key from your master password.
-* **Encryption:** Authenticated symmetric encryption via AES-128 in CBC mode with a SHA-256 HMAC (Fernet specification).
+* **Key Derivation (Memory-Hard Scrypt):** V2 vaults derive keys using `scrypt` ($N=131,072$, $r=8$, $p=1$, requiring $\approx 128\text{ MB}$ RAM per attempt) to defeat GPU/ASIC brute-force attacks. Backward compatibility for legacy V1 vaults (PBKDF2HMAC SHA-256 with 600,000 iterations) is maintained with automatic upgrade on save.
+* **Encryption:** Authenticated symmetric encryption via AES-128 in CBC mode with a SHA-256 HMAC (Fernet specification) prepended with a magic format header (`CRP2`).
 * **Salt Rotation:** A fresh, random 16-byte salt (`os.urandom`) is generated on every single save operation to mitigate cryptographic wear and replay attacks.
-* **Destructive Operation Friction:** Structural deletions enforce explicit validation mechanisms based on node depth and type to prevent accidental data loss.
+* **Brute-Force & Timing Defense:** Authentication enforces a minimum constant-time floor (0.5s), exponential cooldown backoff ($1\text{s}, 2\text{s}, 4\text{s}, \dots$), and a hard lockout after 5 consecutive failed attempts.
+* **Metadata & Timestamp Tracking:** Value nodes transparently track ISO-8601 creation and modification timestamps (`created_at`, `updated_at`) inside isolated metadata containers.
+* **Destructive Operation Friction:** Structural deletions enforce explicit validation mechanisms based on node depth and type (`YES` vs `DELETE_ALL`) to prevent accidental data loss.
 * **Dirty State Protection:** In-memory changes are continuously tracked (`has_unsaved_changes`) to prevent unintended data loss when terminating the session without persisting changes.
 * **Zero-Risk Password Migration:** Re-keying exports active RAM state to an entirely new encrypted database container, ensuring existing vaults remain intact if an issue arises.
 * **CSPRNG Password Generation:** Employs the OS-level cryptographically secure pseudo-random number generator (`secrets` module) ensuring non-deterministic entropy across letters, numbers, and symbols.
@@ -20,7 +22,7 @@ Data is decrypted strictly into RAM during runtime and is never leaked to the di
 
 ## 🛠️ Requirements & Installation
 
-To minimize the external attack surface and ensure cross-platform portability, CryptoVault relies strictly on Python's built-in libraries combined with a single, industry-standard cryptographic library.
+To minimize the external attack surface and ensure cross-platform portability, CryptoVault relies on Python's standard library along with industry-standard cryptographic and clipboard utilities.
 
 ### Prerequisites
 - Python 3.7+
@@ -60,7 +62,7 @@ python -m venv venv
 .\venv\Scripts\Activate.ps1
 ```
 
-3. Install the required external core dependency:
+3. Install the required dependencies (`cryptography`, `pyperclip`):
 
 ```bash
 pip install --upgrade pip
@@ -88,11 +90,12 @@ Once authenticated, you can traverse and manipulate your data tree using the fol
 
 | Command | Syntax | Description |
 | --- | --- | --- |
-| `ls` | `ls` or `ls [--tree | --tr]` | Lists indexed directories `[DIR]` and values `[VAL]` at current path. Use `--tree` or `--tr` to render the full recursive tree hierarchy. |
+| `ls` | `ls [--tree \| --tr] [-m \| --mask]` | Lists indexed directories `[DIR]` and values `[VAL]` at current path. Use `--tree` or `--tr` to render recursive tree hierarchy; add `-m` or `--mask` to mask values in tree view. |
 | `cd` | `cd <path>` or `cd <index>` | Navigates into directories using relative, absolute (`/`), multi-segment paths, or numeric indexes. Use `..` to go back. |
 | `mkdir` | `mkdir <key>` | Creates a new empty nested directory (dictionary) at the current level. **Always processes input as a literal name, ignoring index numbers.** |
 | `find` | `find <query> [-k] [-v] [-s]` | Recursively searches the entire vault. Masks values by default unless `-s` (show) is specified; limits scope with `-k` (keys) or `-v` (values). |
-| `get` | `get <key>` or `get <index>` | Displays the value of a specific node. If targeting a directory node, renders its entire nested subtree visually. |
+| `get` | `get <key/id> [-r \| --reveal] [-c \| --copy]` | Displays a node. **Masked by default**; use `-r` to reveal in terminal, or `-c` to copy value directly to system clipboard. Renders nested subtree if targeting a directory. |
+| `info` | `info <key/id>` | Displays metadata for a node, including ISO timestamps (`created_at` and `updated_at`). |
 | `genpass` | `genpass [length] [--no-sym] [--no-num] [--set <key>]` | Generates a cryptographically strong password. Supports flags `-ns` (no symbols), `-nn` (no numbers), and `-s <key>` to directly persist into the active path. |
 | `set` | `set <key/index> <value>` | Assigns a string value to a key or updates an existing node via its index number. Blocks overwriting directory nodes and prompts for confirmation if updating existing values. |
 | `rename` | `rename <key/index> <new_key>` | Renames a key or directory at the current path. Enforces strict name validation (no `/` or spaces) and prevents key collisions. |
@@ -101,7 +104,7 @@ Once authenticated, you can traverse and manipulate your data tree using the fol
 | `paste` | `paste [new_name]` | Pastes clipboard content into current directory. Accepts an optional new key name to prevent collisions or duplicate locally. |
 | `rm` | `rm <exact_key>` | Detaches a key or an entire directory from active RAM state. **Enforces security confirmation and bypasses numeric index translation.** |
 | `passwd` | `passwd <new_file>` | Migrates current vault data into a new encrypted file under a new master password, leaving original database untouched. |
-| `save` | `save` | Rotates the salt, re-encrypts RAM data, and commits changes to disk. Resets unsaved changes state. |
+| `save` | `save` | Derives key via Scrypt, rotates salt, re-encrypts RAM data with `CRP2` header, and commits to disk. |
 | `clear` | `clear` | Clears the screen to prevent optical leaking of sensitive terminal logs. |
 | `exit` | `exit` | Terminates the session. If unsaved changes exist in RAM, prompts for explicit user confirmation before exiting. |
 
@@ -137,6 +140,19 @@ Available Keys:
   1. [VAL] prod_db_host
   2. [VAL] secondary_db
 
+[Vault:/infrastructure]🔑 get 1
+prod_db_host: ********
+
+[Vault:/infrastructure]🔑 get 1 -r -c
+prod_db_host: 10.0.0.5
+[-] Value for 'prod_db_host' copied to system clipboard.
+
+[Vault:/infrastructure]🔑 info 1
+
+Metadata for 'prod_db_host':
+  Created At: 2026-11-03T03:15:20.104128
+  Updated At: 2026-11-03T03:15:20.104128
+
 [Vault:/infrastructure]🔑 copy 1
 [-] Copied 'prod_db_host' to clipboard.
 
@@ -145,13 +161,13 @@ Available Keys:
 
 [Vault:/infrastructure]🔑 cd ..
 
-[Vault:/]🔑 ls --tree
+[Vault:/]🔑 ls --tree -m
 
 ./
 └── infrastructure/
-    ├── backup_db_host: 10.0.0.5
-    ├── prod_db_host: 10.0.0.5
-    └── secondary_db: 10.0.0.6
+    ├── backup_db_host: ********
+    ├── prod_db_host: ********
+    └── secondary_db: ********
 
 [Vault:/]🔑 find host
 
@@ -166,10 +182,10 @@ Search Results for 'host' (2 found):
 Generated Password: kP9#mX2$vL8*wZ5!
 [-] Successfully set 'api_token'. Remember to 'save'.
 
-[Vault:/]🔑 save
+[Vault:/infrastructure]🔑 save
 [+] Database encrypted and safely written to disk.
 
-[Vault:/]🔑 exit
+[Vault:/infrastructure]🔑 exit
 Exiting.
 ```
 
