@@ -8,12 +8,13 @@ Data is decrypted strictly into RAM during runtime and is never leaked to the di
 
 ## 🔒 Security Architecture
 
-* **Key Derivation (Memory-Hard Scrypt):** V2 vaults derive keys using `scrypt` ($N=131,072$, $r=8$, $p=1$, requiring $\approx 128\text{ MB}$ RAM per attempt) to defeat GPU/ASIC brute-force attacks. Backward compatibility for legacy V1 vaults (PBKDF2HMAC SHA-256 with 600,000 iterations) is maintained with automatic upgrade on save.
+* **Key Derivation (Memory-Hard Scrypt):** V2 vaults derive keys using `scrypt` ($N=131,072$, $r=8$, $p=1$, requiring $pprox 128\text{ MB}$ RAM per attempt) to defeat GPU/ASIC brute-force attacks. Backward compatibility for legacy V1 vaults (PBKDF2HMAC SHA-256 with 600,000 iterations) is maintained with automatic upgrade on save.
 * **Encryption:** Authenticated symmetric encryption via AES-128 in CBC mode with a SHA-256 HMAC (Fernet specification) prepended with a magic format header (`CRP2`).
 * **Salt Rotation:** A fresh, random 16-byte salt (`os.urandom`) is generated on every single save operation to mitigate cryptographic wear and replay attacks.
 * **Brute-Force & Timing Defense:** Authentication enforces a minimum constant-time floor (0.5s), exponential cooldown backoff ($1\text{s}, 2\text{s}, 4\text{s}, \dots$), and a hard lockout after 5 consecutive failed attempts.
 * **Metadata & Timestamp Tracking:** Value nodes transparently track ISO-8601 creation and modification timestamps (`created_at`, `updated_at`) inside isolated metadata containers.
 * **Destructive Operation Friction:** Structural deletions enforce explicit validation mechanisms based on node depth and type (`YES` vs `DELETE_ALL`) to prevent accidental data loss.
+* **Encrypted Subtree Import / Export:** Subtrees can be exported into standalone encrypted files protected with independent passphrases and imported securely into other vaults without exposing plaintext data to disk.
 * **Dirty State Protection:** In-memory changes are continuously tracked (`has_unsaved_changes`) to prevent unintended data loss when terminating the session without persisting changes.
 * **Zero-Risk Password Migration:** Re-keying exports active RAM state to an entirely new encrypted database container, ensuring existing vaults remain intact if an issue arises.
 * **CSPRNG Password Generation:** Employs the OS-level cryptographically secure pseudo-random number generator (`secrets` module) ensuring non-deterministic entropy across letters, numbers, and symbols.
@@ -105,6 +106,8 @@ Once authenticated, you can traverse and manipulate your data tree using the fol
 | `paste` | `paste [new_name]` | Pastes clipboard content into current directory. Accepts an optional new key name to prevent collisions or duplicate locally. |
 | `rm` | `rm <exact_key>` | Detaches a key or an entire directory from active RAM state. **Enforces security confirmation and bypasses numeric index translation.** |
 | `passwd` | `passwd <new_file>` | Migrates current vault data into a new encrypted file under a new master password, leaving original database untouched. |
+| `export` | `export <key/id> <filename>` | Exports a specific node/subtree into an encrypted standalone `.crp` file with a dedicated passphrase. |
+| `import` | `import <filename>` | Decrypts and imports an external encrypted `.crp` file into the current directory branch. |
 | `save` | `save` | Derives key via Scrypt, rotates salt, re-encrypts RAM data with `CRP2` header, and commits to disk. |
 | `clear` | `clear` | Clears the screen to prevent optical leaking of sensitive terminal logs. |
 | `exit` | `exit` | Terminates the session. If unsaved changes exist in RAM, prompts for explicit user confirmation before exiting. |
@@ -120,7 +123,7 @@ Once authenticated, you can traverse and manipulate your data tree using the fol
 ```text
 $ python main.py production_secrets
 
-=== Secure Backup Manager CLI ===
+=== Secure Backup Manager ===
 Enter Master Password: 
 [-] Access Granted. Vault loaded into RAM.
 
@@ -190,6 +193,11 @@ Generated Password: kP9#mX2$vL8*wZ5!
   Total Keys/Values: 3
   Maximum Tree Depth: 1
   Estimated DB Size: 418 B
+
+[Vault:/infrastructure]🔑 export prod_db_host db_host_backup.crp
+=== Encrypting Exported File ===
+Enter password for the export file: 
+[+] Successfully exported 'prod_db_host' to 'db_host_backup.crp'.
 
 [Vault:/infrastructure]🔑 save
 [+] Database encrypted and safely written to disk.

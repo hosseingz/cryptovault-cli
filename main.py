@@ -287,6 +287,49 @@ class SecureBackupManager:
         _traverse(self.data, 0)
         return stats
 
+    def export_branch(self, keys: list, password: str, export_filepath: str) -> bool:
+        """
+        Exports a specific subtree to a securely encrypted standalone file.
+        Uses the same Scrypt+Fernet architecture for secure transit.
+        """
+        node_to_export = self.get_value(keys, raw=True)
+        if node_to_export is None:
+            return False
+
+        # Create a temporary manager to handle encryption exactly like main file
+        temp_manager = SecureBackupManager(export_filepath)
+        # Deep copy ensures we don't accidentally mutate the active RAM state
+        temp_manager.data = copy.deepcopy(node_to_export) 
+        temp_manager.save_file(password)
+        return True
+
+    def import_branch(self, import_filepath: str, password: str, destination_keys: list) -> bool:
+        """
+        Imports an encrypted standalone file into a specific node within the active RAM tree.
+        """
+        temp_manager = SecureBackupManager(import_filepath)
+        if not temp_manager.load_file(password):
+            return False
+
+        # Fetch the destination parent
+        current = self.data
+        if destination_keys:
+            for key in destination_keys[:-1]:
+                if key not in current or not isinstance(current[key], dict):
+                    current[key] = {}
+                current = current[key]
+            
+            target_key = destination_keys[-1]
+            if target_key in current and isinstance(current[target_key], dict) and not self._is_wrapped_value(current[target_key]):
+                 current[target_key].update(temp_manager.data)
+            else:
+                 current[target_key] = temp_manager.data
+        else:
+            # Import to root
+            self.data.update(temp_manager.data)
+            
+        self.has_unsaved_changes = True
+        return True
 
 class SecureBackupCLI:
     def __init__(self, manager: SecureBackupManager):
@@ -957,6 +1000,67 @@ class SecureBackupCLI:
             
         print(f"  Estimated DB Size: {size_str}")
 
+    def cmd_export(self, args: list):
+        """
+        Exports a node to a separate encrypted file.
+        Syntax: export <key/id> <filename>
+        """
+        if len(args) < 2:
+            print("[!] Usage: export <key_name or id> <filename>")
+            return
+        
+        target = args[0]
+        filename = args[1]
+        
+        if not filename.endswith(".crp"):
+             filename += ".crp"
+
+        if os.path.exists(filename):
+             print(f"[!] File '{filename}' already exists. Aborting.")
+             return
+             
+        target_key = self._resolve_key(target)
+        node = self._get_current_node()
+        
+        if not isinstance(node, dict) or target_key not in node:
+            print(f"[!] Key or Index '{target}' not found here.")
+            return
+            
+        full_path = self.current_path + [target_key]
+        
+        print("=== Encrypting Exported File ===")
+        export_password = getpass.getpass("Enter password for the export file: ")
+        if not export_password:
+             print("[!] Password cannot be empty.")
+             return
+             
+        if self.manager.export_branch(full_path, export_password, filename):
+            print(f"[+] Successfully exported '{target_key}' to '{filename}'.")
+        else:
+            print("[!] Failed to export branch.")
+
+    def cmd_import(self, args: list):
+        """
+        Imports an encrypted file into the current directory.
+        Syntax: import <filename>
+        """
+        if len(args) < 1:
+            print("[!] Usage: import <filename>")
+            return
+            
+        filename = args[0]
+        if not os.path.exists(filename):
+             print(f"[!] File '{filename}' does not exist.")
+             return
+             
+        print("=== Decrypting Import File ===")
+        import_password = getpass.getpass("Enter password for the import file: ")
+        
+        if self.manager.import_branch(filename, import_password, self.current_path):
+             print(f"[+] Successfully imported '{filename}' into current path. Remember to 'save'.")
+        else:
+             print("[!] Failed to import file. Incorrect password or corrupted data.")
+
     def cmd_help(self):
         """Prints available commands."""
         print("\nCommands:")
@@ -974,6 +1078,8 @@ class SecureBackupCLI:
         print("  paste [new]                            - Paste item into current path (optional new name)")
         print("  rm <key>                               - Delete a key or directory (Requires precise literal name)")
         print("  passwd <new_file>                      - Export vault to a new file with a new password")
+        print("  export <k/id> <file>                   - Export a node to a separate encrypted file")
+        print("  import <file>                          - Import an encrypted file into the current path")
         print("  save                                   - Encrypt and commit changes to disk")
         print("  stats                                  - View vault statistics (dirs, keys, depth, size)")
         print("  clear                                  - Clear the terminal screen")
@@ -1105,6 +1211,12 @@ class SecureBackupCLI:
                         print("[!] Usage: passwd <new_vault_filename>")
                     else:
                         self.cmd_passwd(user_input[1])
+                elif cmd == "export":
+                    raw_args = raw_line.split()[1:]
+                    self.cmd_export(raw_args)
+                elif cmd == "import":
+                    raw_args = raw_line.split()[1:]
+                    self.cmd_import(raw_args)
                 elif cmd == "save":
                     self.manager.save_file(self.master_password)
                     print("[+] Database encrypted and safely written to disk.")
