@@ -96,6 +96,7 @@ Once authenticated, you can traverse and manipulate your data tree using the fol
 | `find` | `find <query> [-k] [-v] [-s]` | Recursively searches the entire vault. Masks values by default unless `-s` (show) is specified; limits scope with `-k` (keys) or `-v` (values). |
 | `get` | `get <key/id> [-r \| --reveal] [-c \| --copy]` | Displays a node. **Masked by default**; use `-r` to reveal in terminal, or `-c` to copy value directly to system clipboard. Renders nested subtree if targeting a directory. |
 | `info` | `info <key/id>` | Displays metadata for a node, including ISO timestamps (`created_at` and `updated_at`). |
+| `stats` | `stats` | Displays statistics for the loaded vault, including total directory count, total key-value nodes, maximum tree depth, and estimated in-memory size. |
 | `genpass` | `genpass [length] [--no-sym] [--no-num] [--set <key>]` | Generates a cryptographically strong password. Supports flags `-ns` (no symbols), `-nn` (no numbers), and `-s <key>` to directly persist into the active path. |
 | `set` | `set <key/index> <value>` | Assigns a string value to a key or updates an existing node via its index number. Blocks overwriting directory nodes and prompts for confirmation if updating existing values. |
 | `rename` | `rename <key/index> <new_key>` | Renames a key or directory at the current path. Enforces strict name validation (no `/` or spaces) and prevents key collisions. |
@@ -181,6 +182,14 @@ Search Results for 'host' (2 found):
 
 Generated Password: kP9#mX2$vL8*wZ5!
 [-] Successfully set 'api_token'. Remember to 'save'.
+
+[Vault:/infrastructure]🔑 stats
+
+=== Vault Statistics ===
+  Total Directories: 1
+  Total Keys/Values: 3
+  Maximum Tree Depth: 1
+  Estimated DB Size: 418 B
 
 [Vault:/infrastructure]🔑 save
 [+] Database encrypted and safely written to disk.

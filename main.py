@@ -263,6 +263,29 @@ class SecureBackupManager:
     def get_all_data(self) -> dict:
         """Returns the entire dictionary currently held in RAM."""
         return self.data
+        
+    def get_stats(self) -> dict:
+        """Calculates and returns statistics about the vault structure."""
+        stats = {
+            "total_dirs": 0,
+            "total_keys": 0,
+            "max_depth": 0,
+            "estimated_size_bytes": len(json.dumps(self.data).encode('utf-8'))
+        }
+
+        def _traverse(node, current_depth):
+            stats["max_depth"] = max(stats["max_depth"], current_depth)
+            for key, val in node.items():
+                if key == "_meta":
+                    continue
+                if isinstance(val, dict) and not self._is_wrapped_value(val):
+                    stats["total_dirs"] += 1
+                    _traverse(val, current_depth + 1)
+                else:
+                    stats["total_keys"] += 1
+
+        _traverse(self.data, 0)
+        return stats
 
 
 class SecureBackupCLI:
@@ -352,12 +375,13 @@ class SecureBackupCLI:
 
         # 3. Fallback: Return raw target (will naturally fail later if invalid)
         return target
+        
     def authenticate(self) -> bool:
         """
         Handles the initial login/decryption phase with Brute-Force protection.
         Implements constant-time floor, exponential backoff, and hard lockout.
         """
-        print("=== Secure Backup Manager CLI ===")
+        print("=== Secure Backup Manager ===")
         
         failed_attempts = 0
         
@@ -915,6 +939,24 @@ class SecureBackupCLI:
         else:
             print(f"\n[i] No metadata available for '{target_key}' (likely a legacy or pure directory node).")
 
+    def cmd_stats(self):
+        """Displays statistics about the current database."""
+        stats = self.manager.get_stats()
+        print("\n=== Vault Statistics ===")
+        print(f"  Total Directories: {stats['total_dirs']}")
+        print(f"  Total Keys/Values: {stats['total_keys']}")
+        print(f"  Maximum Tree Depth: {stats['max_depth']}")
+        
+        size_bytes = stats['estimated_size_bytes']
+        if size_bytes < 1024:
+            size_str = f"{size_bytes} B"
+        elif size_bytes < 1024 * 1024:
+            size_str = f"{size_bytes / 1024:.2f} KB"
+        else:
+            size_str = f"{size_bytes / (1024 * 1024):.2f} MB"
+            
+        print(f"  Estimated DB Size: {size_str}")
+
     def cmd_help(self):
         """Prints available commands."""
         print("\nCommands:")
@@ -933,6 +975,7 @@ class SecureBackupCLI:
         print("  rm <key>                               - Delete a key or directory (Requires precise literal name)")
         print("  passwd <new_file>                      - Export vault to a new file with a new password")
         print("  save                                   - Encrypt and commit changes to disk")
+        print("  stats                                  - View vault statistics (dirs, keys, depth, size)")
         print("  clear                                  - Clear the terminal screen")
         print("  exit                                   - Exit the manager")
 
@@ -981,6 +1024,8 @@ class SecureBackupCLI:
                         self.cmd_ls(tree_mode=tree_mode, mask_values=mask_values)
                 elif cmd == "help":
                     self.cmd_help()
+                elif cmd == "stats":
+                    self.cmd_stats()
                 elif cmd == "clear":
                     self._clear_screen()
                 elif cmd == "cd":
