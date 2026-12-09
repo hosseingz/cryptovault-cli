@@ -374,6 +374,7 @@ class TestSecureBackupCLI(unittest.TestCase):
         self.cli.master_password = "MasterPassword1!"
 
     def tearDown(self):
+        self.cli._cancel_clipboard_timer()
         self.tmpdir.cleanup()
 
     def test_authenticate_success(self):
@@ -875,6 +876,96 @@ class TestSecureBackupCLI(unittest.TestCase):
         self.assertTrue(reloaded.load_file(self.cli.master_password))
         self.assertEqual(reloaded.get_value(["k1"]), "v1")
         self.assertIsNone(reloaded.get_value(["k2"]))
+
+    def test_cmd_get_copy_schedules_timer_and_prints_warnings(self):
+        self.mgr.set_value(["gmail"], "s3cr3t")
+        fake_pyperclip = types.SimpleNamespace(copy=MagicMock(), paste=MagicMock(return_value="s3cr3t"))
+        fake_timer = MagicMock()
+
+        with patch.dict(sys.modules, {"pyperclip": fake_pyperclip}), \
+             patch("main.threading.Timer", return_value=fake_timer) as mock_timer, \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.cli.cmd_get("gmail", copy_to_clipboard=True)
+
+        output = out.getvalue()
+        fake_pyperclip.copy.assert_called_once_with("s3cr3t")
+        mock_timer.assert_called_once()
+        self.assertEqual(mock_timer.call_args[0][0], self.cli.clipboard_clear_seconds)
+        self.assertTrue(fake_timer.daemon)
+        fake_timer.start.assert_called_once()
+        self.assertIn("auto-clear in 30s", output)
+        self.assertIn("clipboard history", output.lower())
+        self.assertIn("sync", output.lower())
+
+    def test_clipboard_timer_clears_only_when_unchanged(self):
+        self.mgr.set_value(["gmail"], "s3cr3t")
+        fake_pyperclip = types.SimpleNamespace(copy=MagicMock(), paste=MagicMock(return_value="s3cr3t"))
+        created_timers = []
+
+        def fake_timer_factory(interval, callback):
+            timer = MagicMock()
+            timer.callback = callback
+            created_timers.append(timer)
+            return timer
+
+        with patch.dict(sys.modules, {"pyperclip": fake_pyperclip}), \
+             patch("main.threading.Timer", side_effect=fake_timer_factory), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.cli.cmd_get("gmail", copy_to_clipboard=True)
+            # Simulate timer firing while clipboard still holds the secret
+            created_timers[0].callback()
+
+        self.assertEqual(fake_pyperclip.copy.call_args_list[-1][0][0], "")
+        self.assertIsNone(self.cli._clipboard_timer)
+
+        # Now simulate clipboard changed to another value before timer fires
+        fake_pyperclip.copy.reset_mock()
+        fake_pyperclip.paste.return_value = "user_copied_something_else"
+        with patch.dict(sys.modules, {"pyperclip": fake_pyperclip}), \
+             patch("main.threading.Timer", side_effect=fake_timer_factory), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.cli.cmd_get("gmail", copy_to_clipboard=True)
+            created_timers[1].callback()
+
+        fake_pyperclip.copy.assert_called_once_with("s3cr3t")
+
+    def test_clipboard_timer_cancels_previous_and_handles_errors(self):
+        self.mgr.set_value(["k1"], "v1")
+        self.mgr.set_value(["k2"], "v2")
+        fake_pyperclip = types.SimpleNamespace(copy=MagicMock(), paste=MagicMock(side_effect=RuntimeError("no clipboard")))
+        created_timers = []
+
+        def fake_timer_factory(interval, callback):
+            timer = MagicMock()
+            timer.callback = callback
+            created_timers.append(timer)
+            return timer
+
+        with patch.dict(sys.modules, {"pyperclip": fake_pyperclip}), \
+             patch("main.threading.Timer", side_effect=fake_timer_factory), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.cli.cmd_get("k1", copy_to_clipboard=True)
+            first_timer = created_timers[0]
+            self.cli.cmd_get("k2", copy_to_clipboard=True)
+            second_timer = created_timers[1]
+
+            first_timer.cancel.assert_called_once()
+            # Callback should swallow pyperclip exceptions gracefully
+            second_timer.callback()
+
+        self.assertIsNone(self.cli._clipboard_timer)
+
+    def test_run_exit_cancels_active_clipboard_timer(self):
+        fake_timer = MagicMock()
+        self.cli._clipboard_timer = fake_timer
+
+        with patch.object(self.cli, "authenticate", return_value=True), \
+             patch("builtins.input", side_effect=KeyboardInterrupt), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.cli.run()
+
+        fake_timer.cancel.assert_called_once()
+        self.assertIsNone(self.cli._clipboard_timer)
 
 
 if __name__ == "__main__":

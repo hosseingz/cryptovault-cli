@@ -6,6 +6,7 @@ import datetime
 import getpass
 import secrets
 import tempfile
+import threading
 import shutil
 import base64
 import string
@@ -390,6 +391,34 @@ class SecureBackupCLI:
         self.master_password = ""
         self.clipboard = None  # Stores metadata: {'op': 'COPY'|'CUT', 'path': list, 'key': str}
         self.max_login_attempts = 5
+        self.clipboard_clear_seconds = 30
+        self._clipboard_timer = None
+
+    def _cancel_clipboard_timer(self):
+        """Cancels any pending clipboard auto-clear timer."""
+        if self._clipboard_timer is not None:
+            self._clipboard_timer.cancel()
+            self._clipboard_timer = None
+
+    def _schedule_clipboard_clear(self, secret_value: str):
+        """Schedules a daemon timer to clear the clipboard if it still matches secret_value."""
+        self._cancel_clipboard_timer()
+
+        def _clear_if_unchanged():
+            try:
+                import pyperclip
+                if pyperclip.paste() == secret_value:
+                    pyperclip.copy("")
+            except Exception:
+                pass
+            finally:
+                if self._clipboard_timer is timer:
+                    self._clipboard_timer = None
+
+        timer = threading.Timer(self.clipboard_clear_seconds, _clear_if_unchanged)
+        timer.daemon = True
+        self._clipboard_timer = timer
+        timer.start()
  
 
     def _clear_screen(self):
@@ -631,10 +660,15 @@ class SecureBackupCLI:
                 if copy_to_clipboard:
                     try:
                         import pyperclip
-                        pyperclip.copy(str(actual_val))
-                        print(f"[-] Value for '{target_key}' copied to system clipboard.")
+                        secret_str = str(actual_val)
+                        pyperclip.copy(secret_str)
+                        print(f"[-] Value for '{target_key}' copied to system clipboard. It will auto-clear in {self.clipboard_clear_seconds}s.")
+                        print("[!] Warning: OS clipboard history (e.g., Windows Clipboard History) or cloud clipboard sync may retain the secret even after auto-clear.")
+                        self._schedule_clipboard_clear(secret_str)
                     except ImportError:
                         print("[!] 'pyperclip' module is not installed. Run 'pip install pyperclip' to enable system clipboard copying.")
+                    except Exception as e:
+                        print(f"[!] Failed to copy to clipboard: {e}")
         else:
             print(f"[!] Key or Index '{key}' not found here.")
 
@@ -1151,140 +1185,143 @@ class SecureBackupCLI:
 
         self.cmd_help()
 
-        while True:
-            try:
-                self._print_prompt()
-                raw_line = input().strip()
-                if not raw_line:
-                    continue
-
-                user_input = raw_line.split(maxsplit=2)
-                cmd = user_input[0].lower()
-
-                if cmd == "exit":
-                    if self.manager.has_unsaved_changes:
-                        print("[⚠️ WARNING] You have unsaved changes in memory!")
-                        confirm = input("--> Are you sure you want to exit without saving? (y/N): ").strip().lower()
-                        if confirm not in ("y", "yes"):
-                            print("[-] Exit aborted. Use 'save' to persist your changes.")
-                            continue
-
-                    print("Exiting.")
-                    break
-                elif cmd == "ls":
-                    raw_args = raw_line.split()[1:]
-                    tree_mode = False
-                    mask_values = False
-                    invalid_flag = False
-                    for arg in raw_args:
-                        if arg.lower() in ("--tree", "--tr"):
-                            tree_mode = True
-                        elif arg.lower() in ("-m", "--mask"):
-                            mask_values = True
-                        else:
-                            print(f"[!] Unknown option '{arg}'. Usage: ls [--tree | --tr] [-m | --mask]")
-                            invalid_flag = True
-                            break
-                    if not invalid_flag:
-                        self.cmd_ls(tree_mode=tree_mode, mask_values=mask_values)
-                elif cmd == "help":
-                    self.cmd_help()
-                elif cmd == "stats":
-                    self.cmd_stats()
-                elif cmd == "clear":
-                    self._clear_screen()
-                elif cmd == "cd":
-                    if len(user_input) < 2:
-                        print("[!] Usage: cd <key_name or id> or cd ..")
-                    else:
-                        self.cmd_cd(user_input[1])
-                elif cmd == "mkdir":
-                    if len(user_input) < 2:
-                        print("[!] Usage: mkdir <key_name>")
-                    else:
-                        self.cmd_mkdir(user_input[1])
-                elif cmd == "find":
-                    raw_args = raw_line.split()[1:]
-                    self.cmd_find(raw_args)
-                elif cmd == "info":
-                    if len(user_input) < 2:
-                        print("[!] Usage: info <key_name or id>")
-                    else:
-                        self.cmd_info(user_input[1])
-                elif cmd == "get":
-                    raw_args = raw_line.split()[1:]
-                    if not raw_args:
-                        print("[!] Usage: get <key_name or id> [-r | --reveal] [-c | --copy]")
+        try:
+            while True:
+                try:
+                    self._print_prompt()
+                    raw_line = input().strip()
+                    if not raw_line:
                         continue
-                    
-                    target_key = raw_args[0]
-                    reveal = False
-                    copy_to_clipboard = False
-                    
-                    for arg in raw_args[1:]:
-                        if arg.lower() in ("-r", "--reveal"):
-                            reveal = True
-                        elif arg.lower() in ("-c", "--copy"):
-                            copy_to_clipboard = True
-                        else:
-                            print(f"[!] Unknown option '{arg}'.")
-                    
-                    self.cmd_get(target_key, reveal=reveal, copy_to_clipboard=copy_to_clipboard)
-                elif cmd == "genpass":
-                    # Extract all arguments following the 'genpass' command
-                    raw_args = raw_line.split()[1:]
-                    self.cmd_genpass(raw_args)
-                elif cmd == "set":
-                    if len(user_input) < 3:
-                        print("[!] Usage: set <key_name or id> <value>")
-                    else:
-                        self.cmd_set(user_input[1], user_input[2])
-                elif cmd == "rename":
-                    if len(user_input) < 3:
-                        print("[!] Usage: rename <key_name or id> <new_key_name>")
-                    else:
-                        self.cmd_rename(user_input[1], user_input[2])
-                elif cmd == "copy":
-                    if len(user_input) < 2:
-                        print("[!] Usage: copy <key_name or id>")
-                    else:
-                        self.cmd_copy(user_input[1])
-                elif cmd == "cut":
-                    if len(user_input) < 2:
-                        print("[!] Usage: cut <key_name or id>")
-                    else:
-                        self.cmd_cut(user_input[1])
-                elif cmd == "paste":
-                    if len(user_input) > 2:
-                        print("[!] Usage: paste [new_key_name] (key names cannot contain spaces)")
-                    else:
-                        new_name = user_input[1] if len(user_input) == 2 else None
-                        self.cmd_paste(new_name)
-                elif cmd == "rm":
-                    if len(user_input) < 2:
-                        print("[!] Usage: rm <exact_key_name>")
-                    else:
-                        self.cmd_rm(user_input[1])
-                elif cmd == "passwd":
-                    if len(user_input) < 2:
-                        print("[!] Usage: passwd <new_vault_filename>")
-                    else:
-                        self.cmd_passwd(user_input[1])
-                elif cmd == "export":
-                    raw_args = raw_line.split()[1:]
-                    self.cmd_export(raw_args)
-                elif cmd == "import":
-                    raw_args = raw_line.split()[1:]
-                    self.cmd_import(raw_args)
-                elif cmd == "save":
-                    self.manager.save_file(self.master_password)
-                    print("[+] Database encrypted and safely written to disk.")
-                else:
-                    print("[!] Unknown command. Type 'help' for available options.")
 
-            except (KeyboardInterrupt, EOFError):
-                print("\nSession interrupted. Exiting safely.")
-                break
+                    user_input = raw_line.split(maxsplit=2)
+                    cmd = user_input[0].lower()
+
+                    if cmd == "exit":
+                        if self.manager.has_unsaved_changes:
+                            print("[⚠️ WARNING] You have unsaved changes in memory!")
+                            confirm = input("--> Are you sure you want to exit without saving? (y/N): ").strip().lower()
+                            if confirm not in ("y", "yes"):
+                                print("[-] Exit aborted. Use 'save' to persist your changes.")
+                                continue
+
+                        print("Exiting.")
+                        break
+                    elif cmd == "ls":
+                        raw_args = raw_line.split()[1:]
+                        tree_mode = False
+                        mask_values = False
+                        invalid_flag = False
+                        for arg in raw_args:
+                            if arg.lower() in ("--tree", "--tr"):
+                                tree_mode = True
+                            elif arg.lower() in ("-m", "--mask"):
+                                mask_values = True
+                            else:
+                                print(f"[!] Unknown option '{arg}'. Usage: ls [--tree | --tr] [-m | --mask]")
+                                invalid_flag = True
+                                break
+                        if not invalid_flag:
+                            self.cmd_ls(tree_mode=tree_mode, mask_values=mask_values)
+                    elif cmd == "help":
+                        self.cmd_help()
+                    elif cmd == "stats":
+                        self.cmd_stats()
+                    elif cmd == "clear":
+                        self._clear_screen()
+                    elif cmd == "cd":
+                        if len(user_input) < 2:
+                            print("[!] Usage: cd <key_name or id> or cd ..")
+                        else:
+                            self.cmd_cd(user_input[1])
+                    elif cmd == "mkdir":
+                        if len(user_input) < 2:
+                            print("[!] Usage: mkdir <key_name>")
+                        else:
+                            self.cmd_mkdir(user_input[1])
+                    elif cmd == "find":
+                        raw_args = raw_line.split()[1:]
+                        self.cmd_find(raw_args)
+                    elif cmd == "info":
+                        if len(user_input) < 2:
+                            print("[!] Usage: info <key_name or id>")
+                        else:
+                            self.cmd_info(user_input[1])
+                    elif cmd == "get":
+                        raw_args = raw_line.split()[1:]
+                        if not raw_args:
+                            print("[!] Usage: get <key_name or id> [-r | --reveal] [-c | --copy]")
+                            continue
+                        
+                        target_key = raw_args[0]
+                        reveal = False
+                        copy_to_clipboard = False
+                        
+                        for arg in raw_args[1:]:
+                            if arg.lower() in ("-r", "--reveal"):
+                                reveal = True
+                            elif arg.lower() in ("-c", "--copy"):
+                                copy_to_clipboard = True
+                            else:
+                                print(f"[!] Unknown option '{arg}'.")
+                        
+                        self.cmd_get(target_key, reveal=reveal, copy_to_clipboard=copy_to_clipboard)
+                    elif cmd == "genpass":
+                        # Extract all arguments following the 'genpass' command
+                        raw_args = raw_line.split()[1:]
+                        self.cmd_genpass(raw_args)
+                    elif cmd == "set":
+                        if len(user_input) < 3:
+                            print("[!] Usage: set <key_name or id> <value>")
+                        else:
+                            self.cmd_set(user_input[1], user_input[2])
+                    elif cmd == "rename":
+                        if len(user_input) < 3:
+                            print("[!] Usage: rename <key_name or id> <new_key_name>")
+                        else:
+                            self.cmd_rename(user_input[1], user_input[2])
+                    elif cmd == "copy":
+                        if len(user_input) < 2:
+                            print("[!] Usage: copy <key_name or id>")
+                        else:
+                            self.cmd_copy(user_input[1])
+                    elif cmd == "cut":
+                        if len(user_input) < 2:
+                            print("[!] Usage: cut <key_name or id>")
+                        else:
+                            self.cmd_cut(user_input[1])
+                    elif cmd == "paste":
+                        if len(user_input) > 2:
+                            print("[!] Usage: paste [new_key_name] (key names cannot contain spaces)")
+                        else:
+                            new_name = user_input[1] if len(user_input) == 2 else None
+                            self.cmd_paste(new_name)
+                    elif cmd == "rm":
+                        if len(user_input) < 2:
+                            print("[!] Usage: rm <exact_key_name>")
+                        else:
+                            self.cmd_rm(user_input[1])
+                    elif cmd == "passwd":
+                        if len(user_input) < 2:
+                            print("[!] Usage: passwd <new_vault_filename>")
+                        else:
+                            self.cmd_passwd(user_input[1])
+                    elif cmd == "export":
+                        raw_args = raw_line.split()[1:]
+                        self.cmd_export(raw_args)
+                    elif cmd == "import":
+                        raw_args = raw_line.split()[1:]
+                        self.cmd_import(raw_args)
+                    elif cmd == "save":
+                        self.manager.save_file(self.master_password)
+                        print("[+] Database encrypted and safely written to disk.")
+                    else:
+                        print("[!] Unknown command. Type 'help' for available options.")
+
+                except (KeyboardInterrupt, EOFError):
+                    print("\nSession interrupted. Exiting safely.")
+                    break
+        finally:
+            self._cancel_clipboard_timer()
 
 
 if __name__ == "__main__":
