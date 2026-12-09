@@ -497,9 +497,12 @@ class TestSecureBackupCLI(unittest.TestCase):
         self.assertEqual(self.mgr.get_value(["token"]), "abc")
 
         # Cancel overwrite
-        with patch("builtins.input", return_value="n"), \
+        with patch("builtins.input", return_value="n") as mock_input, \
              patch("sys.stdout", new_callable=io.StringIO) as out:
             self.cli.cmd_set("token", "xyz")
+        prompt_text = mock_input.call_args[0][0]
+        self.assertNotIn("abc", prompt_text)
+        self.assertNotIn("abc", out.getvalue())
         self.assertEqual(self.mgr.get_value(["token"]), "abc")
         self.assertIn("Update cancelled", out.getvalue())
 
@@ -543,7 +546,17 @@ class TestSecureBackupCLI(unittest.TestCase):
 
         self.assertIn("secret", self.mgr.data["src_dir"])
         self.assertIn("secret_copy", self.mgr.data["dest_dir"])
+        self.assertEqual(self.mgr.get_value(["dest_dir", "secret_copy"]), "pw")
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.cli.cmd_get("secret_copy", reveal=True)
+        self.assertIn("pw", out.getvalue())
+        self.assertNotIn("_meta", out.getvalue())
         self.assertIsNotNone(self.cli.clipboard)
+
+        # Modifying source must not affect copied destination
+        self.mgr.set_value(["src_dir", "secret"], "pw_changed")
+        self.assertEqual(self.mgr.get_value(["dest_dir", "secret_copy"]), "pw")
+        self.mgr.set_value(["src_dir", "secret"], "pw")
 
         # Self-descendant cut prevention
         self.cli.cmd_cd("/")
@@ -569,6 +582,60 @@ class TestSecureBackupCLI(unittest.TestCase):
             self.cli.cmd_paste("secret_moved")
         self.assertNotIn("secret", self.mgr.data["src_dir"])
         self.assertIn("secret_moved", self.mgr.data["dest_dir"])
+        self.assertEqual(self.mgr.get_value(["dest_dir", "secret_moved"]), "pw")
+        self.assertIsNone(self.cli.clipboard)
+
+    def test_cmd_copy_and_cut_paste_directory_preserves_structure(self):
+        self.mgr.create_directory(["src_folder", "sub"])
+        self.mgr.set_value(["src_folder", "k1"], "v1")
+        self.mgr.set_value(["src_folder", "sub", "k2"], "v2")
+        self.mgr.create_directory(["dest_root"])
+
+        # Copy directory into dest_root
+        self.cli.cmd_cd("/")
+        with patch("sys.stdout", new_callable=io.StringIO):
+            self.cli.cmd_copy("src_folder")
+            self.cli.cmd_cd("/dest_root")
+            self.cli.cmd_paste("copied_folder")
+
+        self.assertIn("src_folder", self.mgr.data)
+        self.assertIn("copied_folder", self.mgr.data["dest_root"])
+        copied_node = self.mgr.data["dest_root"]["copied_folder"]
+        self.assertFalse(self.mgr._is_wrapped_value(copied_node))
+
+        # Verify ls shows [DIR] and cd/get work inside copied directory
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.cli.cmd_ls()
+        self.assertIn("[DIR]", out.getvalue())
+
+        self.cli.cmd_cd("/dest_root/copied_folder")
+        self.assertEqual(self.cli.current_path, ["dest_root", "copied_folder"])
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.cli.cmd_get("k1", reveal=True)
+        self.assertIn("v1", out.getvalue())
+
+        self.cli.cmd_cd("sub")
+        self.assertEqual(self.cli.current_path, ["dest_root", "copied_folder", "sub"])
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.cli.cmd_get("k2", reveal=True)
+        self.assertIn("v2", out.getvalue())
+
+        # Modifying source must not affect copied directory
+        self.mgr.set_value(["src_folder", "k1"], "v1_modified")
+        self.assertEqual(self.mgr.get_value(["dest_root", "copied_folder", "k1"]), "v1")
+
+        # Cut directory and paste into dest_root
+        self.cli.cmd_cd("/")
+        with patch("sys.stdout", new_callable=io.StringIO):
+            self.cli.cmd_cut("src_folder")
+            self.cli.cmd_cd("/dest_root")
+            self.cli.cmd_paste("moved_folder")
+
+        self.assertNotIn("src_folder", self.mgr.data)
+        self.assertIn("moved_folder", self.mgr.data["dest_root"])
+        self.assertFalse(self.mgr._is_wrapped_value(self.mgr.data["dest_root"]["moved_folder"]))
+        self.assertEqual(self.mgr.get_value(["dest_root", "moved_folder", "k1"]), "v1_modified")
+        self.assertEqual(self.mgr.get_value(["dest_root", "moved_folder", "sub", "k2"]), "v2")
         self.assertIsNone(self.cli.clipboard)
 
     def test_cmd_rm_confirmations_and_literal_only(self):
@@ -705,9 +772,14 @@ class TestSecureBackupCLI(unittest.TestCase):
             self.cli.cmd_copy("src")
 
         # Cancel overwrite
-        with patch("builtins.input", return_value="n"), \
+        with patch("builtins.input", return_value="n") as mock_input, \
              patch("sys.stdout", new_callable=io.StringIO) as out:
             self.cli.cmd_paste("dst")
+        prompt_text = mock_input.call_args[0][0]
+        self.assertNotIn("old_val", prompt_text)
+        self.assertNotIn("_meta", prompt_text)
+        self.assertNotIn("old_val", out.getvalue())
+        self.assertNotIn("_meta", out.getvalue())
         self.assertIn("Paste cancelled", out.getvalue())
         self.assertEqual(self.mgr.get_value(["dst"]), "old_val")
 
@@ -716,7 +788,20 @@ class TestSecureBackupCLI(unittest.TestCase):
              patch("sys.stdout", new_callable=io.StringIO) as out:
             self.cli.cmd_paste("dst")
         self.assertIn("Successfully copied", out.getvalue())
-        self.assertNotEqual(self.mgr.get_value(["dst"]), "old_val")
+        self.assertEqual(self.mgr.get_value(["dst"]), "new_val")
+        raw_dst = self.mgr.get_value(["dst"], raw=True)
+        self.assertTrue(self.mgr._is_wrapped_value(raw_dst))
+        self.assertIn("updated_at", raw_dst["_meta"])
+
+        # Cut overwrite cancelled must NOT delete source
+        self.mgr.set_value(["cut_src"], "keep_me")
+        with patch("sys.stdout", new_callable=io.StringIO):
+            self.cli.cmd_cut("cut_src")
+        with patch("builtins.input", return_value="n"), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            self.cli.cmd_paste("dst")
+        self.assertEqual(self.mgr.get_value(["cut_src"]), "keep_me")
+        self.assertEqual(self.mgr.get_value(["dst"]), "new_val")
 
     def test_cmd_export_and_import_cli(self):
         self.mgr.set_value(["item"], "secret_item")

@@ -652,9 +652,7 @@ class SecureBackupCLI:
                 print(f"[!] Target '{target_key}' is a directory. Cannot overwrite a directory with a value.")
                 return
 
-            raw_target = node[target_key]
-            current_val = raw_target["value"] if self.manager._is_wrapped_value(raw_target) else raw_target
-            confirm = input(f"[?] Key '{target_key}' exists (current: '{current_val}'). Overwrite? (y/N): ").strip().lower()
+            confirm = input(f"[?] Key '{target_key}' already exists. Overwrite? (y/N): ").strip().lower()
             if confirm not in ("y", "yes"):
                 print("[-] Update cancelled.")
                 return
@@ -795,17 +793,26 @@ class SecureBackupCLI:
                 print(f"[!] Target '{dest_key}' already exists as a directory. Use 'paste <new_name>' to avoid collision.")
                 return
 
-            confirm = input(f"[?] Key '{dest_key}' already exists (current: '{dest_node[dest_key]}'). Overwrite? (y/N): ").strip().lower()
+            confirm = input(f"[?] Key '{dest_key}' already exists. Overwrite? (y/N): ").strip().lower()
             if confirm not in ("y", "yes"):
                 print("[-] Paste cancelled.")
                 return
 
         # Deep copy to ensure complete structural independence
         payload = copy.deepcopy(src_parent[src_key])
-        dest_full_path = self.current_path + [dest_key]
 
-        # Atomic commit to destination
-        self.manager.set_value(dest_full_path, payload)
+        # Preserve wrapped value nodes and directories without double-wrapping
+        if self.manager._is_wrapped_value(payload):
+            if isinstance(payload.get("_meta"), dict):
+                payload["_meta"]["updated_at"] = datetime.datetime.now().isoformat()
+            dest_node[dest_key] = payload
+            self.manager.has_unsaved_changes = True
+        elif isinstance(payload, dict):
+            dest_node[dest_key] = payload
+            self.manager.has_unsaved_changes = True
+        else:
+            dest_full_path = self.current_path + [dest_key]
+            self.manager.set_value(dest_full_path, payload)
 
         if op == "CUT":
             self.manager.remove_value(src_full_path)
