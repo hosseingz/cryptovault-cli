@@ -5,6 +5,8 @@ from cryptography.fernet import Fernet
 import datetime
 import getpass
 import secrets
+import tempfile
+import shutil
 import base64
 import string
 import json
@@ -89,23 +91,70 @@ class SecureBackupManager:
         except Exception:
             return False
 
-    def save_file(self, password: str):
+    def _validate_v2_file(self, filepath: str, password: str) -> None:
         """
-        Encrypts the in-memory database using scrypt (Memory-Hard) with fresh salt rotation.
-        Prepends the 'CRP2' header to enforce modern cryptographic defenses.
+        Reads back a written V2 vault file and verifies the CRP2 header,
+        salt, Fernet decryption with the given password, and JSON structure.
         """
-        json_bytes = json.dumps(self.data, indent=4).encode('utf-8')
-        salt = os.urandom(16)
+        with open(filepath, 'rb') as file:
+            payload = file.read()
+
+        if len(payload) < 20 or not payload.startswith(self.MAGIC_HEADER):
+            raise ValueError("Vault validation failed: invalid CRP2 header.")
+
+        salt = payload[4:20]
+        ciphertext = payload[20:]
         key = self._derive_key_scrypt(password, salt)
-        fernet = Fernet(key)
-        ciphertext = fernet.encrypt(json_bytes)
+        decrypted_bytes = Fernet(key).decrypt(ciphertext)
+        json.loads(decrypted_bytes.decode('utf-8'))
 
-        # Structure: [4 bytes Magic "CRP2"][16 bytes Salt][Fernet Ciphertext]
-        payload = self.MAGIC_HEADER + salt + ciphertext
+    def save_file(self, password: str, create_backup: bool = True):
+        """
+        Encrypts the in-memory database using scrypt (Memory-Hard) with fresh salt rotation,
+        writes atomically via a validated same-directory temp file, and optionally preserves
+        the previous vault as a .bak file before replacing.
+        """
+        tmp_path = None
+        try:
+            json_bytes = json.dumps(self.data, indent=4).encode('utf-8')
+            salt = os.urandom(16)
+            key = self._derive_key_scrypt(password, salt)
+            fernet = Fernet(key)
+            ciphertext = fernet.encrypt(json_bytes)
 
-        with open(self.filepath, 'wb') as file:
-            file.write(payload)
-        self.has_unsaved_changes = False
+            # Structure: [4 bytes Magic "CRP2"][16 bytes Salt][Fernet Ciphertext]
+            payload = self.MAGIC_HEADER + salt + ciphertext
+
+            target_dir = os.path.dirname(os.path.abspath(self.filepath))
+            target_name = os.path.basename(self.filepath)
+            with tempfile.NamedTemporaryFile(
+                mode='wb',
+                dir=target_dir,
+                prefix=f".{target_name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                tmp_file.write(payload)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+
+            self._validate_v2_file(tmp_path, password)
+
+            if create_backup and os.path.exists(self.filepath):
+                shutil.copy2(self.filepath, self.filepath + ".bak")
+
+            os.replace(tmp_path, self.filepath)
+            tmp_path = None
+            self.has_unsaved_changes = False
+        except Exception:
+            self.has_unsaved_changes = True
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
     def set_value(self, keys: list, value):
         """
@@ -299,9 +348,12 @@ class SecureBackupManager:
         # Create a temporary manager to handle encryption exactly like main file
         temp_manager = SecureBackupManager(export_filepath)
         # Deep copy ensures we don't accidentally mutate the active RAM state
-        temp_manager.data = copy.deepcopy(node_to_export) 
-        temp_manager.save_file(password)
-        return True
+        temp_manager.data = copy.deepcopy(node_to_export)
+        try:
+            temp_manager.save_file(password, create_backup=False)
+            return True
+        except Exception:
+            return False
 
     def import_branch(self, import_filepath: str, password: str, destination_keys: list) -> bool:
         """
