@@ -2,8 +2,10 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from cryptography.hazmat.primitives import hashes
 from cryptography.fernet import Fernet
+from typing import Optional
 import datetime
 import getpass
+import hashlib
 import secrets
 import tempfile
 import threading
@@ -12,19 +14,146 @@ import base64
 import string
 import json
 import copy
+import uuid
 import sys
 import time
 import os
 
 
+VAULT_META_KEY = "_vault_meta"
+
+
+class RollbackDetectedError(Exception):
+    """Raised when a loaded vault shows version rollback or split-brain conflict."""
+
+    def __init__(
+        self,
+        message: str,
+        reason: str = "rollback",
+        vault_id: Optional[str] = None,
+        loaded_version: int = 0,
+        expected_version: int = 0,
+        local_version: Optional[int] = None,
+        manifest_version: Optional[int] = None,
+        loaded_sha256: Optional[str] = None,
+        expected_sha256: Optional[str] = None,
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.vault_id = vault_id
+        self.loaded_version = loaded_version
+        self.expected_version = expected_version
+        self.local_version = local_version
+        self.manifest_version = manifest_version
+        self.loaded_sha256 = loaded_sha256
+        self.expected_sha256 = expected_sha256
+
 
 class SecureBackupManager:
-    def __init__(self, filepath="passwords.crp"):
+    def __init__(self, filepath="passwords.crp", state_filepath=None):
         self.filepath = filepath
+        default_state_path = os.path.expanduser("~/.cryptovault/state.json")
+        self.state_filepath = (
+            default_state_path
+            if state_filepath is None
+            else state_filepath
+        )
+        self._is_default_state_path = (
+            state_filepath is None
+            or os.path.abspath(self.state_filepath) == os.path.abspath(default_state_path)
+        )
         self.data = {}  # Holds the unencrypted data strictly in RAM
         self.has_unsaved_changes = False
 
     MAGIC_HEADER = b"CRP2"
+
+    @staticmethod
+    def _parse_non_negative_int(value, default: int = 0) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return default
+        return value
+
+    @staticmethod
+    def _parse_str(value) -> Optional[str]:
+        if isinstance(value, str) and value.strip():
+            return value
+        return None
+
+    def _manifest_path(self) -> str:
+        return f"{self.filepath}.manifest.json"
+
+    def _extract_vault_meta(self, data: dict) -> tuple:
+        if not isinstance(data, dict):
+            return None, 0
+        meta = data.get(VAULT_META_KEY)
+        if not isinstance(meta, dict):
+            return None, 0
+        vault_id = self._parse_str(meta.get("vault_id"))
+        version = self._parse_non_negative_int(meta.get("version"), default=0)
+        return vault_id, version
+
+    def _atomic_write_json(self, filepath: str, payload_dict: dict) -> None:
+        abs_path = os.path.abspath(filepath)
+        target_dir = os.path.dirname(abs_path)
+        os.makedirs(target_dir, exist_ok=True)
+        target_name = os.path.basename(abs_path)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='w',
+                encoding='utf-8',
+                dir=target_dir,
+                prefix=f".{target_name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                json.dump(payload_dict, tmp_file, indent=4)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, abs_path)
+            tmp_path = None
+        except Exception:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+
+    def _read_state(self) -> dict:
+        if not self.state_filepath or not os.path.exists(self.state_filepath):
+            return {}
+        try:
+            with open(self.state_filepath, 'r', encoding='utf-8') as f:
+                state = json.load(f)
+            return state if isinstance(state, dict) else {}
+        except (OSError, json.JSONDecodeError, ValueError):
+            return {}
+
+    def _update_local_state(self, vault_id: str, version: int, sha256_hex: str, updated_at: str) -> None:
+        state = self._read_state()
+        state[vault_id] = {
+            "last_version": version,
+            "last_sha256": sha256_hex,
+            "updated_at": updated_at,
+        }
+        try:
+            self._atomic_write_json(self.state_filepath, state)
+        except PermissionError:
+            if not self._is_default_state_path:
+                raise
+
+    def _read_manifest(self) -> Optional[dict]:
+        manifest_path = self._manifest_path()
+        if not os.path.exists(manifest_path):
+            return None
+        try:
+            with open(manifest_path, 'r', encoding='utf-8') as f:
+                manifest = json.load(f)
+            return manifest if isinstance(manifest, dict) else None
+        except (OSError, json.JSONDecodeError, ValueError):
+            return None
 
     def _derive_key_scrypt(self, password: str, salt: bytes) -> bytes:
         """
@@ -50,13 +179,15 @@ class SecureBackupManager:
         )
         return base64.urlsafe_b64encode(kdf.derive(password.encode('utf-8')))
 
-    def load_file(self, password: str) -> bool:
+    def load_file(self, password: str, allow_rollback: bool = False, track_state: bool = True) -> bool:
         """
         Reads the encrypted file, detects KDF format, and decrypts content into RAM.
-        Supports both V2 (scrypt) and legacy V1 (PBKDF2) formats.
+        Supports both V2 (scrypt) and legacy V1 (PBKDF2) formats, as well as
+        rollback and split-brain version conflict detection.
         """
         if not os.path.exists(self.filepath):
             self.data = {}
+            self.has_unsaved_changes = False
             return True
 
         try:
@@ -66,8 +197,11 @@ class SecureBackupManager:
             if len(payload) < 16:
                 return False
 
+            file_sha256 = hashlib.sha256(payload).hexdigest()
+            is_v2 = payload.startswith(self.MAGIC_HEADER)
+
             # V2 Format: Starts with Magic Header "CRP2"
-            if payload.startswith(self.MAGIC_HEADER):
+            if is_v2:
                 if len(payload) < 20:  # 4 bytes magic + 16 bytes salt
                     return False
                 salt = payload[4:20]
@@ -81,16 +215,128 @@ class SecureBackupManager:
 
             fernet = Fernet(key)
             decrypted_bytes = fernet.decrypt(ciphertext)
-            self.data = json.loads(decrypted_bytes.decode('utf-8'))
-            self.has_unsaved_changes = False
-
-            if not payload.startswith(self.MAGIC_HEADER):
-                print("\n[i] Notice: Vault opened using legacy PBKDF2 format.")
-                print("    Execute 'save' to upgrade this vault to memory-hard Scrypt (128MB RAM protection).")
-
-            return True
+            loaded_data = json.loads(decrypted_bytes.decode('utf-8'))
+            if not isinstance(loaded_data, dict):
+                return False
         except Exception:
             return False
+
+        if track_state:
+            vault_id, loaded_version = self._extract_vault_meta(loaded_data)
+
+            local_entry = None
+            local_last_version = 0
+            local_last_sha256 = None
+            if vault_id is not None:
+                state = self._read_state()
+                raw_entry = state.get(vault_id)
+                if isinstance(raw_entry, dict):
+                    local_entry = raw_entry
+                    local_last_version = self._parse_non_negative_int(raw_entry.get("last_version"), default=0)
+                    local_last_sha256 = self._parse_str(raw_entry.get("last_sha256"))
+
+            manifest = self._read_manifest()
+            manifest_vault_id = None
+            manifest_version = 0
+            manifest_sha256 = None
+            if manifest is not None:
+                manifest_vault_id = self._parse_str(manifest.get("vault_id"))
+                manifest_version = self._parse_non_negative_int(manifest.get("version"), default=0)
+                manifest_sha256 = self._parse_str(manifest.get("vault_sha256"))
+
+            local_version_recorded = local_last_version if local_entry is not None else None
+            manifest_version_recorded = manifest_version if manifest is not None else None
+            expected_version = max(loaded_version, local_last_version, manifest_version)
+
+            conflict_reason = None
+            conflict_msg = None
+            expected_sha256 = None
+
+            if (
+                manifest is not None
+                and vault_id is not None
+                and manifest_vault_id is not None
+                and vault_id != manifest_vault_id
+            ):
+                conflict_reason = "vault_id_mismatch"
+                expected_sha256 = manifest_sha256 or local_last_sha256
+                conflict_msg = (
+                    f"Vault ID mismatch: loaded vault_id '{vault_id}' (v{loaded_version}) "
+                    f"does not match sidecar manifest vault_id '{manifest_vault_id}' (v{manifest_version})."
+                )
+            elif loaded_version < local_last_version or loaded_version < manifest_version:
+                conflict_reason = "rollback"
+                if manifest_version >= local_last_version and manifest_sha256:
+                    expected_sha256 = manifest_sha256
+                else:
+                    expected_sha256 = local_last_sha256
+                conflict_msg = (
+                    f"Rollback detected: loaded vault version {loaded_version} is older than "
+                    f"expected version {expected_version} "
+                    f"(local={local_version_recorded}, manifest={manifest_version_recorded})."
+                )
+            elif loaded_version > 0 and (
+                (
+                    local_last_version > 0
+                    and loaded_version == local_last_version
+                    and local_last_sha256
+                    and file_sha256 != local_last_sha256
+                )
+                or (
+                    manifest_version > 0
+                    and loaded_version == manifest_version
+                    and manifest_sha256
+                    and file_sha256 != manifest_sha256
+                )
+            ):
+                conflict_reason = "split_brain"
+                if (
+                    local_last_version > 0
+                    and loaded_version == local_last_version
+                    and local_last_sha256
+                    and file_sha256 != local_last_sha256
+                ):
+                    expected_sha256 = local_last_sha256
+                else:
+                    expected_sha256 = manifest_sha256
+                conflict_msg = (
+                    f"Split-brain conflict detected at version {loaded_version}: "
+                    f"loaded vault SHA-256 ({file_sha256[:12]}...) differs from "
+                    f"expected SHA-256 ({(expected_sha256 or '')[:12]}...)."
+                )
+
+            if conflict_reason is not None and not allow_rollback:
+                self.data = {}
+                self.has_unsaved_changes = False
+                raise RollbackDetectedError(
+                    conflict_msg,
+                    reason=conflict_reason,
+                    vault_id=vault_id,
+                    loaded_version=loaded_version,
+                    expected_version=expected_version,
+                    local_version=local_version_recorded,
+                    manifest_version=manifest_version_recorded,
+                    loaded_sha256=file_sha256,
+                    expected_sha256=expected_sha256,
+                )
+
+            if vault_id is not None and loaded_version >= local_last_version:
+                if (
+                    local_entry is None
+                    or local_last_version != loaded_version
+                    or local_last_sha256 != file_sha256
+                ):
+                    now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    self._update_local_state(vault_id, loaded_version, file_sha256, now_utc)
+
+        self.data = loaded_data
+        self.has_unsaved_changes = False
+
+        if not is_v2:
+            print("\n[i] Notice: Vault opened using legacy PBKDF2 format.")
+            print("    Execute 'save' to upgrade this vault to memory-hard Scrypt (128MB RAM protection).")
+
+        return True
 
     def _validate_v2_file(self, filepath: str, password: str) -> None:
         """
@@ -109,14 +355,40 @@ class SecureBackupManager:
         decrypted_bytes = Fernet(key).decrypt(ciphertext)
         json.loads(decrypted_bytes.decode('utf-8'))
 
-    def save_file(self, password: str, create_backup: bool = True):
+    def save_file(self, password: str, create_backup: bool = True, track_state: bool = True):
         """
         Encrypts the in-memory database using scrypt (Memory-Hard) with fresh salt rotation,
         writes atomically via a validated same-directory temp file, and optionally preserves
         the previous vault as a .bak file before replacing.
         """
         tmp_path = None
+        had_prev_meta = VAULT_META_KEY in self.data
+        prev_meta = copy.deepcopy(self.data[VAULT_META_KEY]) if had_prev_meta else None
+        vault_replaced = False
+        vault_id = None
+        new_version = 0
+        updated_at = None
+
         try:
+            if track_state:
+                vault_id, current_version = self._extract_vault_meta(self.data)
+                if not vault_id:
+                    vault_id = str(uuid.uuid4())
+                state = self._read_state()
+                local_entry = state.get(vault_id)
+                local_last_version = (
+                    self._parse_non_negative_int(local_entry.get("last_version"), default=0)
+                    if isinstance(local_entry, dict)
+                    else 0
+                )
+                new_version = max(current_version, local_last_version) + 1
+                updated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                self.data[VAULT_META_KEY] = {
+                    "vault_id": vault_id,
+                    "version": new_version,
+                    "updated_at": updated_at,
+                }
+
             json_bytes = json.dumps(self.data, indent=4).encode('utf-8')
             salt = os.urandom(16)
             key = self._derive_key_scrypt(password, salt)
@@ -147,9 +419,27 @@ class SecureBackupManager:
 
             os.replace(tmp_path, self.filepath)
             tmp_path = None
+            vault_replaced = True
             self.has_unsaved_changes = False
+
+            if track_state:
+                vault_sha256 = hashlib.sha256(payload).hexdigest()
+                manifest_data = {
+                    "vault_id": vault_id,
+                    "version": new_version,
+                    "vault_sha256": vault_sha256,
+                    "updated_at": updated_at,
+                }
+                self._atomic_write_json(self._manifest_path(), manifest_data)
+                self._update_local_state(vault_id, new_version, vault_sha256, updated_at)
         except Exception:
-            self.has_unsaved_changes = True
+            if not vault_replaced:
+                if track_state:
+                    if had_prev_meta:
+                        self.data[VAULT_META_KEY] = prev_meta
+                    else:
+                        self.data.pop(VAULT_META_KEY, None)
+                self.has_unsaved_changes = True
             if tmp_path and os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
@@ -162,6 +452,8 @@ class SecureBackupManager:
         Sets a value inside a nested dictionary dynamically using a list of keys.
         Values are wrapped in a metadata dictionary containing the actual value and timestamps.
         """
+        if not keys or keys[0] == VAULT_META_KEY:
+            return
         current = self.data
         for key in keys[:-1]:
             if key not in current or not isinstance(current[key], dict):
@@ -196,6 +488,8 @@ class SecureBackupManager:
         Creates a new empty directory (dictionary) at the specified path.
         Does not wrap the dictionary in metadata.
         """
+        if not keys or keys[0] == VAULT_META_KEY:
+            return
         current = self.data
         for key in keys[:-1]:
             if key not in current or not isinstance(current[key], dict) or self._is_wrapped_value(current[key]):
@@ -215,6 +509,8 @@ class SecureBackupManager:
         If raw=False, unwraps the value from its metadata container for seamless CLI interaction.
         Returns None if the path or key does not exist.
         """
+        if keys and keys[0] == VAULT_META_KEY:
+            return None
         current = self.data
         for key in keys:
             if isinstance(current, dict) and key in current:
@@ -232,7 +528,7 @@ class SecureBackupManager:
         Removes a target key or sub-tree dynamically using its precise path list.
         Returns True if deleted successfully, False if path resolution fails.
         """
-        if not keys:
+        if not keys or keys[0] == VAULT_META_KEY:
             return False
             
         current = self.data
@@ -253,6 +549,10 @@ class SecureBackupManager:
         Renames an existing key inside a nested dictionary path.
         Returns True if successful, False if the path resolution fails or key collision occurs.
         """
+        if (path and path[0] == VAULT_META_KEY) or (
+            not path and (old_key == VAULT_META_KEY or new_key == VAULT_META_KEY)
+        ):
+            return False
         current = self.data
         for key in path:
             if isinstance(current, dict) and key in current:
@@ -280,7 +580,7 @@ class SecureBackupManager:
                 is_dir = isinstance(val, dict)
                 key_matched = search_keys and (target in key.lower())
 
-                if key == "_meta":
+                if key in ("_meta", VAULT_META_KEY):
                     continue
                     
                 is_val_node = self._is_wrapped_value(val)
@@ -326,7 +626,7 @@ class SecureBackupManager:
         def _traverse(node, current_depth):
             stats["max_depth"] = max(stats["max_depth"], current_depth)
             for key, val in node.items():
-                if key == "_meta":
+                if key in ("_meta", VAULT_META_KEY):
                     continue
                 if isinstance(val, dict) and not self._is_wrapped_value(val):
                     stats["total_dirs"] += 1
@@ -342,16 +642,22 @@ class SecureBackupManager:
         Exports a specific subtree to a securely encrypted standalone file.
         Uses the same Scrypt+Fernet architecture for secure transit.
         """
+        if keys and keys[0] == VAULT_META_KEY:
+            return False
+
         node_to_export = self.get_value(keys, raw=True)
         if node_to_export is None:
             return False
 
         # Create a temporary manager to handle encryption exactly like main file
-        temp_manager = SecureBackupManager(export_filepath)
+        temp_manager = SecureBackupManager(export_filepath, state_filepath=self.state_filepath)
         # Deep copy ensures we don't accidentally mutate the active RAM state
-        temp_manager.data = copy.deepcopy(node_to_export)
+        exported_data = copy.deepcopy(node_to_export)
+        if isinstance(exported_data, dict):
+            exported_data.pop(VAULT_META_KEY, None)
+        temp_manager.data = exported_data
         try:
-            temp_manager.save_file(password, create_backup=False)
+            temp_manager.save_file(password, create_backup=False, track_state=False)
             return True
         except Exception:
             return False
@@ -360,9 +666,16 @@ class SecureBackupManager:
         """
         Imports an encrypted standalone file into a specific node within the active RAM tree.
         """
-        temp_manager = SecureBackupManager(import_filepath)
-        if not temp_manager.load_file(password):
+        if destination_keys and destination_keys[0] == VAULT_META_KEY:
             return False
+
+        temp_manager = SecureBackupManager(import_filepath, state_filepath=self.state_filepath)
+        if not temp_manager.load_file(password, allow_rollback=True, track_state=False):
+            return False
+
+        imported_data = copy.deepcopy(temp_manager.data)
+        if isinstance(imported_data, dict):
+            imported_data.pop(VAULT_META_KEY, None)
 
         # Fetch the destination parent
         current = self.data
@@ -371,16 +684,16 @@ class SecureBackupManager:
                 if key not in current or not isinstance(current[key], dict):
                     current[key] = {}
                 current = current[key]
-            
+
             target_key = destination_keys[-1]
             if target_key in current and isinstance(current[target_key], dict) and not self._is_wrapped_value(current[target_key]):
-                 current[target_key].update(temp_manager.data)
+                current[target_key].update(imported_data)
             else:
-                 current[target_key] = temp_manager.data
+                current[target_key] = imported_data
         else:
             # Import to root
-            self.data.update(temp_manager.data)
-            
+            self.data.update(imported_data)
+
         self.has_unsaved_changes = True
         return True
 
@@ -436,6 +749,14 @@ class SecureBackupCLI:
         path_str = "/" + "/".join(self.current_path)
         print(f"\n[Vault:{path_str}]🔑 ", end="")
 
+    def _is_reserved_root_key(self, key: str, node: dict = None) -> bool:
+        """Checks whether key targets the reserved internal _vault_meta at vault root."""
+        if key != VAULT_META_KEY:
+            return False
+        if node is not None:
+            return node is self.manager.get_all_data()
+        return not self.current_path
+
     def _print_tree(self, node: dict, prefix: str = "", mask_values: bool = False):
         """
         Recursively renders nested dictionary structures as a formatted tree.
@@ -444,15 +765,20 @@ class SecureBackupCLI:
             print(f"{prefix}└── (empty)")
             return
 
-        # Sort items: nested directories first, then alphabetically
-        items = sorted(
-            node.items(),
-            key=lambda item: (0 if isinstance(item[1], dict) else 1, item[0].lower())
-        )
+        # Sort items: nested directories first, then alphabetically, filtering internal metadata
+        filtered_items = [
+            (k, v)
+            for k, v in sorted(
+                node.items(),
+                key=lambda item: (0 if isinstance(item[1], dict) else 1, item[0].lower()),
+            )
+            if k not in ("_meta", VAULT_META_KEY)
+        ]
 
-        # Filter out _meta from tree view
-        filtered_items = [(k, v) for k, v in items if k != "_meta"]
-        
+        if not filtered_items:
+            print(f"{prefix}└── (empty)")
+            return
+
         for index, (key, value) in enumerate(filtered_items):
             is_last = (index == len(filtered_items) - 1)
             connector = "└── " if is_last else "├── "
@@ -473,7 +799,10 @@ class SecureBackupCLI:
         Sorts keys within a dictionary node. 
         Directories (nested dicts) come first, then sorted alphabetically.
         """
-        return sorted([k for k in node.keys() if k != "_meta"], key=lambda k: (0 if isinstance(node[k], dict) and not self.manager._is_wrapped_value(node[k]) else 1, k.lower()))
+        return sorted(
+            [k for k in node.keys() if k not in ("_meta", VAULT_META_KEY)],
+            key=lambda k: (0 if isinstance(node[k], dict) and not self.manager._is_wrapped_value(node[k]) else 1, k.lower()),
+        )
 
     def _resolve_key(self, target: str, node: dict = None) -> str:
         """
@@ -485,8 +814,11 @@ class SecureBackupCLI:
         if not isinstance(node, dict):
             return target
 
+        if self._is_reserved_root_key(target, node=node):
+            return target
+
         # 1. Exact Match Priority: If the key literally exists, return it immediately.
-        if target in node:
+        if target in node and target != "_meta":
             return target
 
         # 2. Index Resolution: If input is a number, map it to the sorted list.
@@ -514,9 +846,37 @@ class SecureBackupCLI:
             
             # Start timer for constant-time mitigation
             start_time = time.time()
-            
-            success = self.manager.load_file(password)
-            
+
+            try:
+                success = self.manager.load_file(password)
+            except RollbackDetectedError as err:
+                elapsed = time.time() - start_time
+                if elapsed < 0.5:
+                    time.sleep(0.5 - elapsed)
+
+                print(f"\n[⚠️ ROLLBACK / CONFLICT DETECTED] {err}")
+                print(
+                    f"    Reason: {err.reason} | Vault ID: {err.vault_id or 'N/A'} | "
+                    f"Loaded Version: {err.loaded_version} | Expected Version: {err.expected_version}"
+                )
+                if err.local_version is not None or err.manifest_version is not None:
+                    local_ver_str = err.local_version if err.local_version is not None else "N/A"
+                    manifest_ver_str = err.manifest_version if err.manifest_version is not None else "N/A"
+                    print(
+                        f"    Local State Version: {local_ver_str} | "
+                        f"Manifest Version: {manifest_ver_str}"
+                    )
+                confirm = input("[?] Load this vault anyway? (y/N): ").strip().lower()
+                if confirm in ("y", "yes"):
+                    if self.manager.load_file(password, allow_rollback=True):
+                        self.master_password = password
+                        print("[-] Access Granted. Vault loaded into RAM.")
+                        return True
+                    print("[!] Failed to load vault.")
+                    return False
+                print("[-] Load aborted to protect against rollback/conflict.")
+                return False
+
             # Ensure the operation took at least 0.5 seconds (Constant-time floor)
             elapsed = time.time() - start_time
             if elapsed < 0.5:
@@ -544,7 +904,8 @@ class SecureBackupCLI:
         """Lists keys at the current level or renders the subtree if tree_mode is True."""
         node = self._get_current_node()
         if isinstance(node, dict):
-            if not node:
+            sorted_keys = self._get_sorted_keys(node)
+            if not sorted_keys:
                 print("  (empty directory)")
                 return
 
@@ -555,10 +916,9 @@ class SecureBackupCLI:
                 return
 
             print("\nAvailable Keys:")
-            sorted_keys = self._get_sorted_keys(node)
             display_idx = 1
             for key in sorted_keys:
-                if key == "_meta":
+                if key in ("_meta", VAULT_META_KEY):
                     continue
                 val = node[key]
                 # Determine type: it is a DIR ONLY if it is a dict AND NOT a wrapped value. Otherwise it's a VAL.
@@ -609,6 +969,11 @@ class SecureBackupCLI:
             # Resolve key name or numeric index relative to the current intermediate node
             resolved_seg = self._resolve_key(seg, node=current_node)
 
+            if self._is_reserved_root_key(resolved_seg, node=current_node):
+                loc = "/" + "/".join(temp_path)
+                print(f"[!] Key or Index '{seg}' not found in '{loc}'.")
+                return
+
             if resolved_seg in current_node:
                 if isinstance(current_node[resolved_seg], dict) and not self.manager._is_wrapped_value(current_node[resolved_seg]):
                     temp_path.append(resolved_seg)
@@ -630,6 +995,10 @@ class SecureBackupCLI:
             print("[!] Cannot create a directory inside a value node.")
             return
 
+        if self._is_reserved_root_key(key, node=node):
+            print("[!] '_vault_meta' is reserved for internal vault metadata.")
+            return
+
         # We DO NOT use _resolve_key here. 
         # If the user types 'mkdir 1', they explicitly want a directory named '1'.
         if key in node:
@@ -646,6 +1015,10 @@ class SecureBackupCLI:
         target_key = self._resolve_key(key)
 
         node = self._get_current_node()
+        if self._is_reserved_root_key(target_key, node=node):
+            print(f"[!] Key or Index '{key}' not found here.")
+            return
+
         if isinstance(node, dict) and target_key in node:
             target_value = node[target_key]
             
@@ -681,6 +1054,10 @@ class SecureBackupCLI:
 
         target_key = self._resolve_key(key)
 
+        if self._is_reserved_root_key(target_key, node=node):
+            print("[!] '_vault_meta' is reserved for internal vault metadata.")
+            return
+
         if target_key in node:
             if isinstance(node[target_key], dict) and not self.manager._is_wrapped_value(node[target_key]):
                 print(f"[!] Target '{target_key}' is a directory. Cannot overwrite a directory with a value.")
@@ -703,13 +1080,17 @@ class SecureBackupCLI:
             return
 
         old_key = self._resolve_key(old_target)
-        if old_key not in node:
+        if self._is_reserved_root_key(old_key, node=node) or old_key not in node:
             print(f"[!] Key or Index '{old_target}' not found here.")
             return
 
         new_key = new_key.strip()
         if not new_key:
             print("[!] New key name cannot be empty.")
+            return
+
+        if self._is_reserved_root_key(new_key, node=node):
+            print("[!] '_vault_meta' is reserved for internal vault metadata.")
             return
 
         if "/" in new_key:
@@ -742,7 +1123,7 @@ class SecureBackupCLI:
             return
 
         target_key = self._resolve_key(target)
-        if target_key not in node:
+        if self._is_reserved_root_key(target_key, node=node) or target_key not in node:
             print(f"[!] Key or Index '{target}' not found here.")
             return
 
@@ -761,7 +1142,7 @@ class SecureBackupCLI:
             return
 
         target_key = self._resolve_key(target)
-        if target_key not in node:
+        if self._is_reserved_root_key(target_key, node=node) or target_key not in node:
             print(f"[!] Key or Index '{target}' not found here.")
             return
 
@@ -803,6 +1184,10 @@ class SecureBackupCLI:
 
         # Determine destination key name
         dest_key = new_name.strip() if new_name else src_key
+
+        if self._is_reserved_root_key(dest_key, node=dest_node):
+            print("[!] '_vault_meta' is reserved for internal vault metadata.")
+            return
 
         if new_name:
             if not dest_key:
@@ -867,7 +1252,7 @@ class SecureBackupCLI:
 
         # Explicit Security Friction: Strictly bypass index resolution. 
         # Even if target_key is a valid integer string, treat it strictly as a literal key name.
-        if target_key not in node:
+        if self._is_reserved_root_key(target_key, node=node) or target_key not in node:
             print(f"[!] Key '{target_key}' not found. Note: 'rm' strictly requires literal key names, not numeric IDs.")
             return
 
@@ -930,8 +1315,9 @@ class SecureBackupCLI:
 
         try:
             # Instantiate an isolated manager pointing to the target file
-            new_manager = SecureBackupManager(new_filepath)
+            new_manager = SecureBackupManager(new_filepath, state_filepath=self.manager.state_filepath)
             new_manager.data = copy.deepcopy(self.manager.data)
+            new_manager.data.pop(VAULT_META_KEY, None)
             new_manager.save_file(new_pwd)
             print(f"[+] Successfully migrated vault to new file: '{new_filepath}'.")
             print("[-] Existing database session remains active on the current file.")
@@ -1059,6 +1445,9 @@ class SecureBackupCLI:
     def cmd_info(self, key: str):
         """Displays metadata (creation and modification dates) for a specific key."""
         target_key = self._resolve_key(key)
+        if self._is_reserved_root_key(target_key):
+            print(f"[!] Key or Index '{key}' not found here.")
+            return
         # We need the raw node to access _meta
         current = self.current_path + [target_key]
         raw_node = self.manager.get_value(current, raw=True)
@@ -1115,7 +1504,7 @@ class SecureBackupCLI:
         target_key = self._resolve_key(target)
         node = self._get_current_node()
         
-        if not isinstance(node, dict) or target_key not in node:
+        if self._is_reserved_root_key(target_key, node=node) or not isinstance(node, dict) or target_key not in node:
             print(f"[!] Key or Index '{target}' not found here.")
             return
             
