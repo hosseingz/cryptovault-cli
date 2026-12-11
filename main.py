@@ -1562,10 +1562,14 @@ class SecureBackupCLI:
         print("  passwd <new_file>                      - Export vault to a new file with a new password")
         print("  export <k/id> <file>                   - Export a node to a separate encrypted file")
         print("  import <file>                          - Import an encrypted file into the current path")
-        print("  save                                   - Encrypt and commit changes to disk")
+        print("  save                                   - Encrypt and commit changes to disk (atomic write + .bak backup)")
         print("  stats                                  - View vault statistics (dirs, keys, depth, size)")
         print("  clear                                  - Clear the terminal screen")
         print("  exit                                   - Exit the manager")
+        print("\nNotes:")
+        print(f"  - 'get -c' auto-clears the clipboard after {self.clipboard_clear_seconds}s if unchanged (OS clipboard history/cloud sync may retain copies).")
+        print("  - 'save' writes atomically via a validated temp file and preserves a .bak backup of the previous vault.")
+        print(f"  - Security: The {self.max_login_attempts}-attempt lockout is interactive-only; use a strong Master Password against offline attacks.")
 
     def run(self):
         """Main execution loop for the CLI interaction."""

@@ -11,7 +11,7 @@ Data is decrypted strictly into RAM during runtime and is never leaked to the di
 * **Key Derivation (Memory-Hard Scrypt):** V2 vaults derive keys using `scrypt` ($N=131,072$, $r=8$, $p=1$, requiring $pprox 128\text{ MB}$ RAM per attempt) to defeat GPU/ASIC brute-force attacks. Backward compatibility for legacy V1 vaults (PBKDF2HMAC SHA-256 with 600,000 iterations) is maintained with automatic upgrade on save.
 * **Encryption:** Authenticated symmetric encryption via AES-128 in CBC mode with a SHA-256 HMAC (Fernet specification) prepended with a magic format header (`CRP2`).
 * **Salt Rotation:** A fresh, random 16-byte salt (`os.urandom`) is generated on every single save operation to mitigate cryptographic wear and replay attacks.
-* **Brute-Force & Timing Defense:** Authentication enforces a minimum constant-time floor (0.5s), exponential cooldown backoff ($1\text{s}, 2\text{s}, 4\text{s}, \dots$), and a hard lockout after 5 consecutive failed attempts.
+* **Brute-Force & Timing Defense (Interactive Only):** Interactive authentication enforces a minimum constant-time floor (0.5s), exponential cooldown backoff ($1\text{s}, 2\text{s}, 4\text{s}, \dots$), and a hard lockout after 5 consecutive failed attempts (`max_login_attempts = 5`). This protects interactive CLI sessions only and does **not** prevent offline brute-force attacks against a copied `.crp` file—offline defense relies primarily on a strong, high-entropy Master Password combined with memory-hard `scrypt`.
 * **Metadata & Timestamp Tracking:** Value nodes transparently track ISO-8601 creation and modification timestamps (`created_at`, `updated_at`) inside isolated metadata containers.
 * **Destructive Operation Friction:** Structural deletions enforce explicit validation mechanisms based on node depth and type (`YES` vs `DELETE_ALL`) to prevent accidental data loss.
 * **Encrypted Subtree Import / Export:** Subtrees can be exported into standalone encrypted files protected with independent passphrases and imported securely into other vaults without exposing plaintext data to disk.
@@ -95,7 +95,7 @@ Once authenticated, you can traverse and manipulate your data tree using the fol
 | `cd` | `cd <path>` or `cd <index>` | Navigates into directories using relative, absolute (`/`), multi-segment paths, or numeric indexes. Use `..` to go back. |
 | `mkdir` | `mkdir <key>` | Creates a new empty nested directory (dictionary) at the current level. **Always processes input as a literal name, ignoring index numbers.** |
 | `find` | `find <query> [-k] [-v] [-s]` | Recursively searches the entire vault. Masks values by default unless `-s` (show) is specified; limits scope with `-k` (keys) or `-v` (values). |
-| `get` | `get <key/id> [-r \| --reveal] [-c \| --copy]` | Displays a node. **Masked by default**; use `-r` to reveal in terminal, or `-c` to copy value directly to system clipboard. Renders nested subtree if targeting a directory. |
+| `get` | `get <key/id> [-r \| --reveal] [-c \| --copy]` | Displays a node. **Masked by default**; use `-r` to reveal in terminal, or `-c` to copy value to system clipboard (auto-clears after 30s if unchanged). Renders nested subtree if targeting a directory. |
 | `info` | `info <key/id>` | Displays metadata for a node, including ISO timestamps (`created_at` and `updated_at`). |
 | `stats` | `stats` | Displays statistics for the loaded vault, including total directory count, total key-value nodes, maximum tree depth, and estimated in-memory size. |
 | `genpass` | `genpass [length] [--no-sym] [--no-num] [--set <key>]` | Generates a cryptographically strong password. Supports flags `-ns` (no symbols), `-nn` (no numbers), and `-s <key>` to directly persist into the active path. |
@@ -108,7 +108,7 @@ Once authenticated, you can traverse and manipulate your data tree using the fol
 | `passwd` | `passwd <new_file>` | Migrates current vault data into a new encrypted file under a new master password, leaving original database untouched. |
 | `export` | `export <key/id> <filename>` | Exports a specific node/subtree into an encrypted standalone `.crp` file with a dedicated passphrase. |
 | `import` | `import <filename>` | Decrypts and imports an external encrypted `.crp` file into the current directory branch. |
-| `save` | `save` | Derives key via Scrypt, rotates salt, re-encrypts RAM data with `CRP2` header, and commits to disk. |
+| `save` | `save` | Derives key via Scrypt, rotates salt, re-encrypts RAM data with `CRP2` header, preserves a `.bak` backup, and atomically replaces the vault file via a validated temporary file. |
 | `clear` | `clear` | Clears the screen to prevent optical leaking of sensitive terminal logs. |
 | `exit` | `exit` | Terminates the session. If unsaved changes exist in RAM, prompts for explicit user confirmation before exiting. |
 
@@ -208,11 +208,34 @@ Exiting.
 
 ---
 
+## 💾 Persistence, Backups & Clipboard Behavior
+
+* **Atomic `save` & Validation:** Saving writes the encrypted `CRP2` payload to a temporary file in the same directory, flushes and calls `os.fsync()`, and validates decryption and JSON structure before atomically replacing the target vault via `os.replace`. On success, it also updates `<vault>.manifest.json` alongside the vault and `~/.cryptovault/state.json` for version/rollback tracking.
+* **Automatic `.bak` Backups:** Whenever `save` overwrites an existing `.crp` file (including during automatic V1-to-V2 migration), the previous vault file is preserved as `<vault>.crp.bak` before replacement.
+* **Clipboard Auto-Clear (`get -c`):** Copying a secret with `get -c` schedules a 30-second background timer (`clipboard_clear_seconds = 30`) that clears the system clipboard only if its contents still match the copied secret. Note that OS clipboard history (such as Windows Clipboard History) or cloud clipboard sync may still retain copied secrets after auto-clear.
+
+---
+
+## 🔄 Safe Local Git & Google Drive Workflow
+
+If you store or synchronize your encrypted vault using local Git or Google Drive, follow these practices:
+
+* **Single-Writer Model:** Edit and save the vault from one device at a time and wait for cloud sync to finish before opening it elsewhere. `<vault>.manifest.json` and `~/.cryptovault/state.json` provide rollback and version-conflict detection as a safety net—not a merge tool for concurrent edits.
+* **Git Hygiene & `.gitignore`:** Never commit plaintext exports, unencrypted files, or `.bak` backups to Git. By default, `.gitignore` excludes `*.crp`, `*.manifest.json`, and `*.bak`. If you choose to track an encrypted `.crp` file in a private local repository, keep it strictly encrypted and remember that local Git history retains all past `.crp` snapshots.
+* **Independent Offline Backups & Account Security:** Protect your Google account with MFA or a Passkey, and maintain at least one independent offline backup outside Google Drive. Periodically archive and verify your local repository using Git bundles:
+  ```bash
+  git bundle create cryptovault-backup.bundle --all
+  git bundle verify cryptovault-backup.bundle
+  ```
+
+---
+
 ## ⚠️ Important Security Disclaimers
 
-1. **Memory Safety:** Plaintext structures are held in Python's memory heap during the active session. Ensure your host environment is fully secured against unauthorized local inspection, debugging, or memory dumping processes.
-2. **Zero-Knowledge Recovery:** This architecture features a strict zero-knowledge model. There is no back-door, alternative recovery key, or bypass mechanism. If the master password is lost or forgotten, the underlying data payload cannot be recovered.
-3. **Data Loss Mitigation (Friction Protocol):** Destructive functions (`rm`) utilize varying levels of structural confirmation:
+1. **Offline Brute-Force Attacks:** The 5-attempt login lockout (`max_login_attempts = 5`) and exponential backoff apply only to interactive CLI sessions. An attacker with a copy of your `.crp` file can attempt offline password guesses without triggering CLI lockouts. While memory-hard `scrypt` slows down guessing, your primary defense against offline attacks is a strong, high-entropy Master Password.
+2. **Memory Safety:** Plaintext structures are held in Python's memory heap during the active session. Ensure your host environment is fully secured against unauthorized local inspection, debugging, or memory dumping processes.
+3. **Zero-Knowledge Recovery:** This architecture features a strict zero-knowledge model. There is no back-door, alternative recovery key, or bypass mechanism. If the master password is lost or forgotten, the underlying data payload cannot be recovered.
+4. **Data Loss Mitigation (Friction Protocol):** Destructive functions (`rm`) utilize varying levels of structural confirmation:
 
 * **Leaf/Empty Directories:** Require a literal `YES` confirmation.
 * **Populated Sub-trees:** Require a recursive deep-purge validation string (`DELETE_ALL`) to deter unexpected downstream node termination.
